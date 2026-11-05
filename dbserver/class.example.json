@@ -1,0 +1,21 @@
+{
+    "module_number": "106",
+    "group_number": 1,
+    "instructor": {
+        "firstname": "Hans",
+        "lastname": "Muster",
+        "email": "hans.muster@example.com"
+    },
+    "participants": [
+        {
+            "firstname": "Anna",
+            "lastname": "Müller",
+            "email": "anna.mueller@example.com"
+        },
+        {
+            "firstname": "Luca",
+            "lastname": "Rossi",
+            "email": "luca.rossi@example.com"
+        }
+    ]
+}
