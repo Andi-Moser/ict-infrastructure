@@ -1,1 +1,3 @@
 run/
+loadtest/results/
+loadtest/.venv/

@@ -245,6 +245,12 @@ The image is pinned in `m106.py` (`DEFAULT_IMAGE`), so a new image release never
 2. Test it once with `./m106.py create class.json --image <new image>` and `./m106.py start`, then `destroy`.
 3. Change `DEFAULT_IMAGE` and commit.
 
+## Load test
+
+`loadtest/` contains a test that runs every SQL exercise of the course against the servers, in parallel and with pauses like real students. It checks that the course works on this setup and shows how much load the VM can handle. See [loadtest/README.md](loadtest/README.md).
+
+Known differences between the course and this setup are listed in [course-compatibility.md](course-compatibility.md).
+
 ## Troubleshooting
 
 | Problem | Solution |
