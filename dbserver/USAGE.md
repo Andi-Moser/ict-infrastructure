@@ -77,7 +77,7 @@ You can print the credentials before the servers run. All settings (ports, limit
 
 1. Starts all containers. The image is pulled automatically the first time.
 2. Waits until every SQL Server answers. The first start takes about 30–90 seconds, longer when many containers start at once.
-3. Imports the seed script into every **new** container (if `--seed` was given at `create`). A container counts as new when its data volume doesn't exist yet.
+3. Restores WideWorldImporters (if `--wwi` was given at `create`) and imports the seed script (if `--seed` was given) into every **new** container. A container counts as new when its data volume doesn't exist yet.
 4. Reports any container that didn't come up or whose seed failed.
 
 `start` is safe to run again at any time. Running containers keep running, and stopped ones are started again with their data.
@@ -97,6 +97,7 @@ Ports depend only on the participant number, not on the VM. That stays true when
 | Option | Meaning |
 |---|---|
 | `--seed FILE` | SQL script that is run as `sa` after each creation or reset (see [Seed script](#seed-script)) |
+| `--wwi` | Downloads the WideWorldImporters sample database and restores it after each creation or reset (see [WideWorldImporters](#wideworldimporters)) |
 | `--from N --to M` | Only create participants N to M, inclusive (see [Splitting a class](#splitting-a-class-over-several-vms)) |
 | `--instructor` / `--no-instructor` | Force or skip the instructor container. By default it's only created when `--from` is 1 |
 | `--memory 2g` | Memory limit per container. Minimum `2g` (2000 MB), because SQL Server won't start below that |
@@ -159,7 +160,7 @@ The script asks for confirmation (use `-y` to skip it). It then:
 1. Stops and removes only this student's container.
 2. Deletes their data volume, which removes all their databases.
 3. Starts a fresh container with the **same port and the original password**.
-4. Imports the seed script again.
+4. Restores WideWorldImporters and imports the seed script again (if configured).
 
 All other containers keep running. A reset takes about 30–60 seconds. If a name matches several people, the script lists them; use the number instead.
 
@@ -211,6 +212,33 @@ For large classes, each VM creates a part of the class from the **same** class f
 - It runs as `sa` in the `master` database the first time a container starts, and after every reset, so write it to start from an empty server (`CREATE DATABASE ...`, then `USE ...`).
 - The file is mounted read-only into each container. If you change the file during the course, later resets use the new version. Containers that already exist keep their data.
 - If the script fails, `start` and `reset` show the last lines of the error and tell you which container is affected. Fix the script and run `reset` for those containers.
+
+## WideWorldImporters
+
+`./m106.py create class.json --wwi` gives every server Microsoft's [WideWorldImporters](https://learn.microsoft.com/sql/samples/wide-world-importers-what-is) sample database:
+
+- `create` downloads `WideWorldImporters-Standard.bak` (121 MB) once into `cache/`. Later runs on the same VM use the cached file, so only the first `create` needs internet access. A partial download is detected and removed.
+- The Standard variant is used because it has no In-Memory OLTP or columnstore objects, so it fits the limits of Express.
+- The file is mounted **read-only** into every container at `/backup/WideWorldImporters-Standard.bak`.
+- `start` (new containers) and `reset` restore it as the database `WideWorldImporters`. A restore takes only a few seconds per container (longer on a busy VM), and containers are restored one after another.
+- `--wwi` and `--seed` can be combined. The restore runs first, so the seed script can use or modify `WideWorldImporters`.
+
+Because the backup is mounted, it can also be restored by hand, e.g. to reset only this database or to restore it under a second name for an exercise:
+
+```sql
+RESTORE FILELISTONLY FROM DISK = N'/backup/WideWorldImporters-Standard.bak';  -- shows the logical file names
+
+RESTORE DATABASE WideWorldImporters
+FROM DISK = N'/backup/WideWorldImporters-Standard.bak'
+WITH MOVE N'WWI_Primary'  TO N'/var/opt/mssql/data/WideWorldImporters.mdf',
+     MOVE N'WWI_UserData' TO N'/var/opt/mssql/data/WideWorldImporters_UserData.ndf',
+     MOVE N'WWI_Log'      TO N'/var/opt/mssql/data/WideWorldImporters.ldf',
+     REPLACE;
+```
+
+For a copy under another name, change the database name and the three target file names. Check the logical names in the output of `RESTORE FILELISTONLY` if the statement fails.
+
+To get a fresh download, delete `cache/` before running `create`.
 
 ## Generated files (`run/`)
 

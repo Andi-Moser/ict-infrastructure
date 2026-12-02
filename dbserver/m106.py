@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -27,6 +28,17 @@ RUN_DIR = HERE / "run"
 STATE_FILE = RUN_DIR / "state.json"
 COMPOSE_FILE = RUN_DIR / "docker-compose.yml"
 CSV_FILE = RUN_DIR / "credentials.csv"
+CACHE_DIR = HERE / "cache"
+
+# WideWorldImporters sample database (Standard variant: no In-Memory OLTP or
+# columnstore, so it works within the limits of Express). Downloaded once per
+# host by 'create --wwi', mounted read-only and restored into new containers.
+WWI_URL = ("https://github.com/Microsoft/sql-server-samples/releases/download/"
+           "wide-world-importers-v1.0/WideWorldImporters-Standard.bak")
+WWI_SIZE = 126951424  # bytes, to detect broken or partial downloads
+WWI_FILE = CACHE_DIR / "WideWorldImporters-Standard.bak"
+WWI_MOUNT = "/backup/WideWorldImporters-Standard.bak"
+WWI_DB = "WideWorldImporters"
 
 # Pinned on purpose: a new image release must not change a running course.
 # Update deliberately between courses (see USAGE.md).
@@ -112,6 +124,36 @@ def write_private(path, text):
     os.chmod(str(path), 0o600)
 
 
+def download_wwi():
+    """Download the WWI backup into cache/ unless a complete copy is already there."""
+    if WWI_FILE.is_file() and WWI_FILE.stat().st_size == WWI_SIZE:
+        info("Using cached %s" % WWI_FILE)
+    else:
+        CACHE_DIR.mkdir(exist_ok=True)
+        part = WWI_FILE.with_name(WWI_FILE.name + ".part")
+        info("Downloading WideWorldImporters (%d MB) to %s ..." % (WWI_SIZE // 2**20, WWI_FILE))
+        try:
+            with urllib.request.urlopen(WWI_URL, timeout=60) as r, open(str(part), "wb") as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+        except OSError as e:
+            if part.exists():
+                part.unlink()
+            die("Download of %s failed: %s" % (WWI_URL, e))
+        if part.stat().st_size != WWI_SIZE:
+            size = part.stat().st_size
+            part.unlink()
+            die("Download of %s is incomplete (%d of %d bytes). Try again."
+                % (WWI_URL, size, WWI_SIZE))
+        part.replace(WWI_FILE)
+    # SQL Server runs as a non-root user (mssql) inside the container.
+    os.chmod(str(WWI_FILE), 0o644)
+    return str(WWI_FILE)
+
+
 def confirm(prompt, expected="yes"):
     try:
         answer = input("%s Type '%s' to continue: " % (prompt, expected))
@@ -161,6 +203,15 @@ def check_docker():
         die("Docker or the compose plugin is not usable:\n%s\n"
             "Hint: is your user in the 'docker' group (or run with sudo)?"
             % (r.stderr or r.stdout).strip())
+    # 'compose version' works without the daemon; this one needs access to it.
+    r = run(["docker", "info", "--format", "{{.ServerVersion}}"], check=False, capture=True)
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip()
+        hint = "Is the Docker service running ('sudo systemctl start docker')?"
+        if "permission denied" in msg.lower():
+            hint = ("Your user may not access Docker. Run 'sudo usermod -aG docker $USER', "
+                    "then log out and back in (check with 'groups').")
+        die("Cannot connect to the Docker daemon:\n%s\nHint: %s" % (msg, hint))
 
 
 def container_state(name):
@@ -203,16 +254,49 @@ def volume_exists(name):
     return run(["docker", "volume", "inspect", name], check=False, capture=True).returncode == 0
 
 
-def seed(person):
-    r = run(["docker", "exec", person["container"], "sh", "-c", SQLCMD + " -i /seed/init.sql"],
+def sqlcmd(person, args, label):
+    r = run(["docker", "exec", person["container"], "sh", "-c", SQLCMD + " " + args],
             check=False, capture=True)
     if r.returncode == 0:
-        info("  seeded: %s" % person["container"])
+        info("  %s: %s" % (label, person["container"]))
         return True
-    info("  SEED FAILED: %s" % person["container"])
+    info("  %s FAILED: %s" % (label.upper(), person["container"]))
     out = (r.stdout + r.stderr).strip().splitlines()[-15:]
     info("    " + "\n    ".join(out))
     return False
+
+
+def restore_wwi(person):
+    """Restore WWI, moving each file from its original Windows path to the data dir."""
+    # The logical file names are read from the backup instead of hard-coded.
+    r = run(["docker", "exec", person["container"], "sh", "-c",
+             SQLCMD + " -h -1 -W -s '|' -Q \"SET NOCOUNT ON; RESTORE FILELISTONLY FROM DISK = N'%s'\""
+             % WWI_MOUNT], check=False, capture=True)
+    moves = []
+    for line in r.stdout.splitlines():
+        cols = line.split("|")
+        if r.returncode == 0 and len(cols) > 2 and cols[2] in ("D", "L", "S"):
+            filename = re.split(r"[\\/]", cols[1])[-1]
+            moves.append("MOVE N'%s' TO N'/var/opt/mssql/data/%s'" % (cols[0], filename))
+    if not moves:
+        info("  RESTORE FAILED: %s (cannot read the file list of %s)" % (person["container"], WWI_MOUNT))
+        info("    " + (r.stdout + r.stderr).strip().replace("\n", "\n    "))
+        return False
+    sql = "RESTORE DATABASE %s FROM DISK = N'%s' WITH %s, REPLACE" % (WWI_DB, WWI_MOUNT, ", ".join(moves))
+    return sqlcmd(person, '-Q "%s"' % sql, "restored WWI")
+
+
+def needs_provision(state):
+    return bool(state.get("seed") or state.get("wwi"))
+
+
+def provision(state, person):
+    """Fill a fresh container: restore WWI first, then run the seed script (which may use it)."""
+    if state.get("wwi") and not restore_wwi(person):
+        return False
+    if state.get("seed") and not sqlcmd(person, "-i /seed/init.sql", "seeded"):
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -296,6 +380,8 @@ def build_compose(state):
         }
         if state.get("seed"):
             svc["volumes"].append("%s:/seed/init.sql:ro" % state["seed"])
+        if state.get("wwi"):
+            svc["volumes"].append("%s:%s:ro" % (state["wwi"], WWI_MOUNT))
         if state.get("memory"):
             svc["mem_limit"] = state["memory"]
         if state.get("cpus"):
@@ -390,6 +476,7 @@ def cmd_create(args):
         if not sp.is_file():
             die("Seed file not found: %s" % sp)
         seed_path = str(sp)
+    wwi_path = download_wwi() if args.wwi else None
 
     state = {
         "format": 1,
@@ -401,6 +488,7 @@ def cmd_create(args):
         "cpus": args.cpus,
         "collation": args.collation,
         "seed": seed_path,
+        "wwi": wwi_path,
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
         "people": [],
     }
@@ -437,11 +525,11 @@ def cmd_start(args):
     failed = wait_healthy(state["people"], args.timeout)
 
     seed_failed = []
-    to_seed = [p for p in new if p not in failed] if state.get("seed") else []
+    to_seed = [p for p in new if p not in failed] if needs_provision(state) else []
     if to_seed:
-        info("Importing seed script into %d new container(s)..." % len(to_seed))
+        info("Restoring/seeding %d new container(s)..." % len(to_seed))
         for p in to_seed:
-            if not seed(p):
+            if not provision(state, p):
                 seed_failed.append(p)
 
     if failed or seed_failed:
@@ -450,7 +538,8 @@ def cmd_start(args):
             info("Not ready:   %s -> check 'docker logs %s', then 'reset %d'"
                  % (p["container"], p["container"], p["number"]))
         for p in seed_failed:
-            info("Seed failed: %s -> fix the script, then 'reset %d'" % (p["container"], p["number"]))
+            info("Seed failed: %s -> check the error above, then 'reset %d'"
+                 % (p["container"], p["number"]))
         sys.exit(2)
     info("All containers are ready.")
 
@@ -484,9 +573,9 @@ def cmd_reset(args):
         compose(state, "up", "-d", p["service"], capture=True)
     failed = wait_healthy(targets, args.timeout)
     ok = not failed
-    if state.get("seed"):
+    if needs_provision(state):
         for p in targets:
-            if p not in failed and not seed(p):
+            if p not in failed and not provision(state, p):
                 ok = False
     if not ok:
         sys.exit(2)
@@ -578,6 +667,9 @@ def main():
     c.add_argument("--no-instructor", dest="instructor", action="store_false",
                    help="do not create the instructor container")
     c.add_argument("--seed", help="SQL script imported into every container after start")
+    c.add_argument("--wwi", action="store_true",
+                   help="download WideWorldImporters (Standard) and restore it into every container; "
+                        "the .bak is also mounted read-only at %s" % WWI_MOUNT)
     c.add_argument("--memory", help="memory limit per container, e.g. 2g (minimum 2000m)")
     c.add_argument("--cpus", type=float, help="CPU limit per container, e.g. 1.5")
     c.add_argument("--ip", help="IP printed on the credentials (default: auto-detect)")

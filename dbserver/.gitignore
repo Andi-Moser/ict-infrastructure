@@ -1,3 +1,5 @@
 run/
 loadtest/results/
 loadtest/.venv/
+cache/
+__pycache__/
